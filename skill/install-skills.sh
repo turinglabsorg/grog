@@ -339,7 +339,7 @@ You post a comment the main agent already wrote. `$ARGUMENTS` holds the issue/PR
 3. If a hook blocks the command because the comment breaks a publishing rule (local paths, unpushed or local-only state, effort estimates, process narration, billing), edit only the sentences it names, keep everything else verbatim, and post once more. Blocked again: stop and return the hook's reason.
 4. Return the comment URL from the output, and nothing else.
 
-Never post billed hours on Linear (`Tempo fatturato`, invo hours, estimates). Hours belong only in Invo.
+Never post billed hours on Linear (`Tempo fatturato`, billed hours, estimates). Hours belong only in taxtrkr.
 
 ## Errors
 
