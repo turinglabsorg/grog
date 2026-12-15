@@ -19,13 +19,17 @@ const relayPath = join(here, "..", "tunnel", "relay.py");
 const scratch = mkdtempSync(join(tmpdir(), "grog-tunnel-"));
 const children = [];
 let app;
-after(() => {
-  for (const child of children) child.kill();
+after(async () => {
+  await Promise.all(children.map((child) => new Promise((resolve) => {
+    if (child.exitCode != null || child.signalCode != null) return resolve();
+    child.once("exit", resolve);
+    child.kill();
+  })));
   app?.close();
   rmSync(scratch, { recursive: true, force: true });
 });
 
-const have = (cmd) => spawnSync(cmd, ["--version"], { stdio: "ignore" }).status === 0;
+const have = (cmd) => spawnSync(cmd, [cmd === "openssl" ? "version" : "--version"], { stdio: "ignore" }).status === 0;
 const skip = !have("openssl") || !have("python3") ? "needs openssl and python3" : false;
 
 function sh(args, input) {
@@ -333,6 +337,57 @@ test("grog serve keeps the sites of sites.json online, files only from their fol
   serve.kill();
 });
 
+
+test("serve drains a large Connection: close response to a slow client", { skip, timeout: 20000 }, async (t) => {
+  const body = Buffer.alloc(8 * 1024 * 1024 + 13577, 0x61);
+  body.write("last bytes", body.length - 10);
+  const source = http.createServer((req, res) => {
+    res.writeHead(200, { "content-length": body.length });
+    res.end(body);
+  });
+  await new Promise((resolve) => source.listen(0, "127.0.0.1", resolve));
+  t.after(() => source.close());
+  const host = "download.alien.test";
+  const sites = join(scratch, "download.json");
+  writeFileSync(sites, JSON.stringify({ [host]: { port: source.address().port } }));
+  // Loopback can accept the last TLS write synchronously. Hold it in Node's
+  // write queue as it would be on a slower connection to the relay.
+  const slow = join(scratch, "slow-tls.mjs");
+  writeFileSync(slow, `
+    import tls from "node:tls";
+    const write = tls.TLSSocket.prototype._write;
+    tls.TLSSocket.prototype._write = function (...args) {
+      setTimeout(() => write.apply(this, args), 5);
+    };
+  `);
+  const child = spawn(process.execPath, ["--import", slow, cliPath, "serve"], { env: { ...env(), GROG_SITES: sites } });
+  children.push(child);
+  t.after(() => child.kill());
+  let out = "";
+  child.stdout.on("data", (chunk) => (out += chunk));
+  child.stderr.on("data", (chunk) => (out += chunk));
+  for (let i = 0; i < 100 && !out.includes("-> localhost"); i++) await new Promise((r) => setTimeout(r, 50));
+  assert.match(out, /-> localhost/);
+  const response = await new Promise((resolve, reject) => {
+    const req = https.get({
+      host: "127.0.0.1", port: httpsPort, servername: host, agent: false,
+      headers: { host, connection: "close" }, ca: readFileSync(join(scratch, "ca.pem")),
+    }, resolve);
+    req.setTimeout(4000, () => req.destroy(new Error("download stalled")));
+    req.on("error", reject);
+  });
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers.connection, "close");
+  const sum = createHash("sha256");
+  let received = 0;
+  for await (const chunk of response) {
+    sum.update(chunk);
+    received += chunk.length;
+    await new Promise((r) => setTimeout(r, 4));
+  }
+  assert.equal(received, body.length);
+  assert.equal(sum.digest("hex"), createHash("sha256").update(body).digest("hex"));
+});
 
 test("a restarted relay gives reconnecting clients the same link", { skip }, async () => {
   const { child, url, output } = up([String(appPort)]);
