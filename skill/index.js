@@ -919,8 +919,12 @@ const NOT_LISTENING_HINT =
 function localConnection(port, onReady, onFail) {
   const attempt = (hosts) => {
     const socket = net.connect({ port, host: hosts[0] });
-    socket.once("connect", () => onReady(socket));
-    socket.once("error", () => (hosts.length > 1 ? attempt(hosts.slice(1)) : onFail()));
+    const fail = () => (hosts.length > 1 ? attempt(hosts.slice(1)) : onFail());
+    socket.once("error", fail);
+    socket.once("connect", () => {
+      socket.removeListener("error", fail);
+      onReady(socket);
+    });
   };
   attempt(["127.0.0.1", "::1"]);
 }
@@ -972,8 +976,16 @@ function openTunnel({ port, domain = "", settings, say = console.log, warn = con
           local.pipe(remote);
           remote.pipe(local);
         });
-        const end = () => { local.destroy(); remote.destroy(); release(); };
-        local.on("error", end); remote.on("error", end); local.on("close", end); remote.on("close", end);
+        const abort = () => { local.destroy(); remote.destroy(); release(); };
+        local.once("error", abort);
+        remote.once("error", abort);
+        remote.once("close", abort);
+        local.once("close", () => {
+          // pipe() ends TLS on EOF. A local FIN can arrive while the final
+          // response bytes are still queued for the relay.
+          if (!local.readableEnded || !remote.writableEnded) return abort();
+          if (!remote.destroyed) remote.setTimeout(30000, abort);
+        });
       },
       () => {
         release();
