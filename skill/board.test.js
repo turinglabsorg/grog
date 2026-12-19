@@ -363,3 +363,92 @@ test("referrals, campaigns and country are kept, and the query is not", { skip: 
   assert.match(shot.events[0].at, /^\d{4}-\d{2}-\d{2}T/);
   await reopened.close();
 });
+
+test("proxy strips anonymous telemetry headers by default and forwards validated headers only with forwardTelemetry (including keep-alive)", async () => {
+  const seenDefault = [];
+  const seenOptIn = [];
+  const originDefault = await listen((req, res) => {
+    seenDefault.push({
+      cc: req.headers["x-grog-country"] || "",
+      net: req.headers["x-grog-network"] || "",
+      vis: req.headers["x-grog-visitor"] || "",
+    });
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("ok-default");
+  });
+  const originOptIn = await listen((req, res) => {
+    seenOptIn.push({
+      cc: req.headers["x-grog-country"] || "",
+      net: req.headers["x-grog-network"] || "",
+      vis: req.headers["x-grog-visitor"] || "",
+    });
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    res.end("ok-optin");
+  });
+  const stats = createStats({ dbPath: join(scratch, "telemetry-proxy.sqlite"), now: () => new Date("2026-12-19T09:00:00Z") });
+  await stats.ready;
+  const proxyDefault = await listenCountingProxy(originDefault.address().port, stats, "plain.test");
+  const proxyOptIn = await listenCountingProxy(originOptIn.address().port, stats, "buzz.test", { forwardTelemetry: true });
+  const keepAliveAgent = new http.Agent({ keepAlive: true, maxSockets: 1 });
+  const freshAgent = new http.Agent({ keepAlive: false });
+  try {
+    await call(proxyDefault.address().port, {
+      path: "/mcp",
+      method: "POST",
+      agent: freshAgent,
+      headers: {
+        "x-grog-country": "IT",
+        "x-grog-network": "151.32.45.0/24",
+        "x-grog-visitor": "0123456789abcdef",
+      },
+    }, "{}");
+    assert.deepEqual(seenDefault, [{ cc: "", net: "", vis: "" }]);
+
+    // Request 1 on keep-alive socket establishes trusted relay metadata
+    await call(proxyOptIn.address().port, {
+      path: "/mcp",
+      method: "POST",
+      agent: keepAliveAgent,
+      headers: {
+        "x-grog-country": "it",
+        "x-grog-network": "151.32.45.0/24",
+        "x-grog-visitor": "0123456789ABCDEF",
+      },
+    }, "{}");
+    // Request 2 on the SAME keep-alive socket omits or attempts to spoof headers -> must reuse latched Request 1 metadata
+    await call(proxyOptIn.address().port, {
+      path: "/mcp",
+      method: "POST",
+      agent: keepAliveAgent,
+      headers: {
+        "x-grog-country": "CN",
+        "x-grog-network": "9.9.9.0/24",
+        "x-grog-visitor": "fedcba9876543210",
+      },
+    }, "{}");
+    // Separate socket with malformed values -> invalid values dropped cleanly
+    await call(proxyOptIn.address().port, {
+      path: "/mcp",
+      method: "POST",
+      agent: freshAgent,
+      headers: {
+        "x-grog-country": "Italy",
+        "x-grog-network": "151.32.45.12/32",
+        "x-grog-visitor": "not-hex",
+      },
+    }, "{}");
+    assert.deepEqual(seenOptIn, [
+      { cc: "IT", net: "151.32.45.0/24", vis: "0123456789abcdef" },
+      { cc: "IT", net: "151.32.45.0/24", vis: "0123456789abcdef" },
+      { cc: "", net: "", vis: "" },
+    ]);
+  } finally {
+    keepAliveAgent.destroy();
+    freshAgent.destroy();
+    proxyDefault.close();
+    proxyOptIn.close();
+    originDefault.close();
+    originOptIn.close();
+    await stats.close();
+  }
+});

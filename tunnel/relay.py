@@ -27,16 +27,20 @@ and the bytes are piped both ways, so HTTP, keep-alive and WebSockets all pass.
   the same address within the grace period.
 - Nothing about requests is logged beyond counts.
 - A request for a site domain (a domain with a certificate here) is stamped
-  with `x-grog-country`, the country where that visitor's network is
-  registered. The address is looked up on the relay and is not logged or
-  sent on. `grog up` links are not stamped: their bytes pass untouched.
+  with `x-grog-country` (country where that network is registered),
+  `x-grog-network` (`/24` IPv4 or `/48` IPv6 prefix, zero host bits), and
+  `x-grog-visitor` (16-hex daily rotating HMAC of the visitor address using a
+  relay-only salt). The raw address is never logged or sent on. `grog up` links
+  are not stamped: their bytes pass untouched.
 
 Standard library only (Python 3.10+), plus country.py beside this file.
 """
 
 import asyncio
+import datetime
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -54,6 +58,7 @@ CERT = os.environ.get("GROG_RELAY_CERT", "/etc/grog-relay/fullchain.pem")
 KEY = os.environ.get("GROG_RELAY_KEY", "/etc/grog-relay/privkey.pem")
 DOMAINS_DIR = os.environ.get("GROG_RELAY_DOMAINS_DIR", "/etc/grog-relay/domains")
 STATE = os.environ.get("GROG_RELAY_STATE", "/var/lib/grog-relay/state.json")
+VISITOR_SALT_FILE = os.environ.get("GROG_RELAY_VISITOR_SALT", "")
 TOKEN_SHA256 = os.environ.get("GROG_RELAY_TOKEN_SHA256", "/etc/grog-relay/token.sha256")
 HTTPS_PORT = int(os.environ.get("GROG_RELAY_HTTPS_PORT", "443"))
 HTTP_PORT = int(os.environ.get("GROG_RELAY_HTTP_PORT", "80"))
@@ -222,8 +227,80 @@ def host_of(head):
     return ""
 
 
-def stamp_country(head, ip):
-    """Drop a client-supplied country and, when we know one, write ours.
+STAMPED_HEADERS = frozenset({b"x-grog-country", b"x-grog-network", b"x-grog-visitor"})
+_visitor_salt = None
+
+
+def _visitor_salt_path():
+    if VISITOR_SALT_FILE:
+        return VISITOR_SALT_FILE
+    state_dir = os.path.dirname(STATE)
+    return os.path.join(state_dir, "visitor.salt") if state_dir else ""
+
+
+def get_visitor_salt():
+    """Return a 32-byte relay-only salt for daily rotating anonymous visitor hashes."""
+    global _visitor_salt
+    if _visitor_salt is not None:
+        return _visitor_salt
+    path = _visitor_salt_path()
+    if path:
+        try:
+            with open(path, encoding="ascii") as handle:
+                raw = bytes.fromhex(handle.read().strip())
+                if len(raw) >= 32:
+                    _visitor_salt = raw
+                    return _visitor_salt
+        except (OSError, ValueError):
+            pass
+    salt = secrets.token_bytes(32)
+    if path:
+        try:
+            temporary = path + ".tmp"
+            with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="ascii") as handle:
+                handle.write(salt.hex() + "\n")
+            os.replace(temporary, path)
+        except OSError:
+            pass
+    _visitor_salt = salt
+    return _visitor_salt
+
+
+def _public_ip(ip):
+    if not ip:
+        return None
+    try:
+        addr = ipaddress.ip_address(str(ip).split("%", 1)[0])
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    if any(getattr(addr, name, False) for name in ("is_private", "is_loopback", "is_link_local", "is_reserved", "is_multicast", "is_unspecified")):
+        return None
+    return addr
+
+
+def network_of(ip):
+    """Anonymized network prefix (/24 IPv4 or /48 IPv6) for a public address, or ''."""
+    addr = _public_ip(ip)
+    if addr is None:
+        return ""
+    prefix = 24 if isinstance(addr, ipaddress.IPv4Address) else 48
+    return str(ipaddress.ip_network((addr, prefix), strict=False))
+
+
+def visitor_of(ip, now_utc=None):
+    """Daily rotating 16-hex HMAC for a public address (raw IP never leaves the relay)."""
+    addr = _public_ip(ip)
+    if addr is None:
+        return ""
+    day = (now_utc or datetime.datetime.now(datetime.timezone.utc)).strftime("%Y-%m-%d")
+    msg = f"{day}\n{addr.compressed}".encode("ascii")
+    return hmac.new(get_visitor_salt(), msg, hashlib.sha256).hexdigest()[:16]
+
+
+def stamp_country(head, ip, now_utc=None):
+    """Drop client-supplied grog telemetry headers and write anonymous relay values.
 
     Bytes after the header block stay as they arrived. A head we could not
     finish is left alone.
@@ -236,15 +313,21 @@ def stamp_country(head, ip):
     kept = [lines[0]]
     spoofed = False
     for line in lines[1:]:
-        if line.split(b":", 1)[0].strip().lower() == b"x-grog-country":
+        if line.split(b":", 1)[0].strip().lower() in STAMPED_HEADERS:
             spoofed = True
             continue
         kept.append(line)
     cc = country.country_of(ip)
-    if not spoofed and not cc:
+    net = network_of(ip)
+    vis = visitor_of(ip, now_utc=now_utc)
+    if not spoofed and not cc and not net and not vis:
         return head
     if len(cc) == 2 and cc.isalpha() and cc.isupper():
         kept.append(b"x-grog-country: " + cc.encode("ascii"))
+    if net:
+        kept.append(b"x-grog-network: " + net.encode("ascii"))
+    if vis:
+        kept.append(b"x-grog-visitor: " + vis.encode("ascii"))
     return b"\r\n".join(kept) + head[at:]
 
 
