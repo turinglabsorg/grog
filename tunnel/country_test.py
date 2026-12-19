@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Country table and the site-domain header stamp. No network."""
 
+import datetime
 import ipaddress
 import os
 import tempfile
@@ -80,8 +81,55 @@ class CountryTest(unittest.TestCase):
         self.assertEqual(relay.prepare_head(untouched, "www.alien.test", "127.0.0.1"), untouched)
         public = b"GET / HTTP/1.1\r\nHost: demo.grog.test\r\nX-Grog-Country: US\r\n\r\n"
         self.assertEqual(relay.prepare_head(public, "demo.grog.test", "8.8.8.8"), public)
+        self.assertIn(b"x-grog-network: 1.2.3.0/24", stamped)
+        self.assertIn(b"x-grog-visitor: ", stamped)
+        self.assertNotIn(b"1.2.3.4", stamped)
         self.assertIsNone(relay.site_of("demo.grog.test"))
         self.assertEqual(relay.site_of("www.alien.test"), "alien.test")
+
+    def test_network_and_visitor_anonymization_and_antispoof(self):
+        relay.site_contexts = {"alien.test": object()}
+        self.assertEqual(relay.network_of("1.2.3.4"), "1.2.3.0/24")
+        self.assertEqual(relay.network_of("::ffff:1.2.3.4"), "1.2.3.0/24")
+        self.assertEqual(relay.network_of("2001:678:abcd:1234::99"), "2001:678:abcd::/48")
+        self.assertEqual(relay.network_of("127.0.0.1"), "")
+        self.assertEqual(relay.network_of("10.0.0.5"), "")
+        self.assertEqual(relay.network_of("::1"), "")
+        self.assertEqual(relay.network_of("bad-ip"), "")
+
+        day1 = datetime.datetime(2026, 12, 19, 10, 0, tzinfo=datetime.timezone.utc)
+        day2 = datetime.datetime(2026, 12, 20, 0, 5, tzinfo=datetime.timezone.utc)
+        v1 = relay.visitor_of("1.2.3.4", now_utc=day1)
+        v1_again = relay.visitor_of("::ffff:1.2.3.4", now_utc=day1)
+        v2_same_net = relay.visitor_of("1.2.3.5", now_utc=day1)
+        v1_next_day = relay.visitor_of("1.2.3.4", now_utc=day2)
+        self.assertEqual(len(v1), 16)
+        self.assertEqual(v1, v1_again)
+        self.assertNotEqual(v1, v2_same_net)
+        self.assertNotEqual(v1, v1_next_day)
+        self.assertEqual(relay.visitor_of("127.0.0.1", now_utc=day1), "")
+
+        spoofed = (
+            b"POST /mcp HTTP/1.1\r\n"
+            b"Host: www.alien.test\r\n"
+            b"X-Grog-Country: CN\r\n"
+            b"X-Grog-Network: 9.9.9.0/24\r\n"
+            b"X-Grog-Visitor: deadbeefdeadbeef\r\n"
+            b"\r\n{}"
+        )
+        cleaned_public = relay.stamp_country(spoofed, "1.2.3.4", now_utc=day1)
+        self.assertNotIn(b"CN", cleaned_public)
+        self.assertNotIn(b"9.9.9.0/24", cleaned_public)
+        self.assertNotIn(b"deadbeefdeadbeef", cleaned_public)
+        self.assertIn(b"x-grog-country: IT", cleaned_public)
+        self.assertIn(b"x-grog-network: 1.2.3.0/24", cleaned_public)
+        self.assertIn(b"x-grog-visitor: " + v1.encode("ascii"), cleaned_public)
+        self.assertTrue(cleaned_public.endswith(b"\r\n\r\n{}"))
+
+        cleaned_local = relay.stamp_country(spoofed, "127.0.0.1", now_utc=day1)
+        self.assertNotIn(b"x-grog-country", cleaned_local.lower())
+        self.assertNotIn(b"x-grog-network", cleaned_local.lower())
+        self.assertNotIn(b"x-grog-visitor", cleaned_local.lower())
 
 
 if __name__ == "__main__":

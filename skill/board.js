@@ -103,9 +103,35 @@ export function isBot(userAgent) {
 }
 
 /** 404 a probe here, before a site app or a redirect can see it. */
+const GROG_TELEMETRY_HEADERS = ["x-grog-country", "x-grog-network", "x-grog-visitor"];
+const GROG_NETWORK_RE = /^[0-9a-f.:]{3,40}\/(24|48)$/;
+const GROG_VISITOR_RE = /^[0-9a-f]{16}$/;
+
+function firstHeader(headers, name) {
+  if (!headers) return "";
+  const raw = headers[name];
+  return String(Array.isArray(raw) ? raw[0] : (raw ?? "")).trim();
+}
+
+export function stripGrogTelemetry(headers) {
+  if (!headers) return;
+  for (const name of GROG_TELEMETRY_HEADERS) delete headers[name];
+}
+
+export function readGrogTelemetry(headers) {
+  const ccRaw = firstHeader(headers, "x-grog-country").toUpperCase();
+  const netRaw = firstHeader(headers, "x-grog-network").toLowerCase();
+  const visRaw = firstHeader(headers, "x-grog-visitor").toLowerCase();
+  return {
+    country: /^[A-Z]{2}$/.test(ccRaw) ? ccRaw : "",
+    network: GROG_NETWORK_RE.test(netRaw) ? netRaw : "",
+    visitor: GROG_VISITOR_RE.test(visRaw) ? visRaw : "",
+  };
+}
+
 export function rejectScan(req, res) {
   if (!isScanPath(req.url || "/")) return false;
-  if (req.headers) delete req.headers["x-grog-country"];
+  stripGrogTelemetry(req.headers);
   const body = Buffer.from("Not found");
   res.writeHead(404, {
     "Content-Type": "text/plain; charset=utf-8",
@@ -152,11 +178,9 @@ function referralOf(header) {
 }
 
 function takeCountry(req) {
-  const raw = req.headers["x-grog-country"];
-  delete req.headers["x-grog-country"];
-  const value = Array.isArray(raw) ? raw[0] : raw;
-  const cc = String(value || "").trim().toUpperCase();
-  return /^[A-Z]{2}$/.test(cc) ? cc : "";
+  const { country } = readGrogTelemetry(req.headers);
+  stripGrogTelemetry(req.headers);
+  return country;
 }
 
 function campaignOf(url) {
@@ -891,19 +915,41 @@ function probe(port, host) {
 }
 
 /** Local HTTP in front of a site's own port, so a view can be counted. */
-export function listenCountingProxy(targetPort, stats, siteHost) {
+export function listenCountingProxy(targetPort, stats, siteHost, options = {}) {
+  const forwardTelemetry = Boolean(options?.forwardTelemetry);
   return new Promise((resolve, reject) => {
     let upstreamHost = null;
+    const socketMeta = new WeakMap();
+    const resolveMeta = (req) => {
+      const sock = req.socket;
+      if (sock && socketMeta.has(sock)) {
+        stripGrogTelemetry(req.headers);
+        return socketMeta.get(sock);
+      }
+      const meta = readGrogTelemetry(req.headers);
+      stripGrogTelemetry(req.headers);
+      if (sock) socketMeta.set(sock, meta);
+      return meta;
+    };
     const server = http.createServer(async (req, res) => {
+      const meta = resolveMeta(req);
+      if (meta.country) req.headers["x-grog-country"] = meta.country;
       const planned = stats.plan(siteHost, req);
+      stripGrogTelemetry(req.headers);
       if (rejectScan(req, res)) return;
       if (!upstreamHost) upstreamHost = (await probe(targetPort, "127.0.0.1")) ? "127.0.0.1" : "::1";
+      const upstreamHeaders = { ...req.headers };
+      if (forwardTelemetry) {
+        if (meta.country) upstreamHeaders["x-grog-country"] = meta.country;
+        if (meta.network) upstreamHeaders["x-grog-network"] = meta.network;
+        if (meta.visitor) upstreamHeaders["x-grog-visitor"] = meta.visitor;
+      }
       const proxyReq = http.request({
         hostname: upstreamHost,
         port: targetPort,
         method: req.method,
         path: req.url,
-        headers: req.headers,
+        headers: upstreamHeaders,
       }, (proxyRes) => {
         if (proxyRes.statusCode >= 200 && proxyRes.statusCode < 400) stats.commit(planned);
         const headers = { ...proxyRes.headers };
@@ -921,7 +967,7 @@ export function listenCountingProxy(targetPort, stats, siteHost) {
       req.pipe(proxyReq);
     });
     server.on("upgrade", (req, socket, head) => {
-      delete req.headers["x-grog-country"];
+      const meta = resolveMeta(req);
       if (isScanPath(req.url || "/")) {
         socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: 9\r\n\r\nNot found");
         return;
@@ -929,11 +975,15 @@ export function listenCountingProxy(targetPort, stats, siteHost) {
       const host = upstreamHost || "127.0.0.1";
       const upstream = net.connect(targetPort, host, () => {
         const lines = [`${req.method} ${req.url} HTTP/1.1`];
-        delete req.headers["x-grog-country"];
         for (const [name, value] of Object.entries(req.headers)) {
-          if (name.toLowerCase() === "x-grog-country") continue;
+          if (GROG_TELEMETRY_HEADERS.includes(name.toLowerCase())) continue;
           if (Array.isArray(value)) value.forEach((item) => lines.push(`${name}: ${item}`));
           else if (value != null) lines.push(`${name}: ${value}`);
+        }
+        if (forwardTelemetry) {
+          if (meta.country) lines.push(`x-grog-country: ${meta.country}`);
+          if (meta.network) lines.push(`x-grog-network: ${meta.network}`);
+          if (meta.visitor) lines.push(`x-grog-visitor: ${meta.visitor}`);
         }
         upstream.write(`${lines.join("\r\n")}\r\n\r\n`);
         if (head?.length) upstream.write(head);

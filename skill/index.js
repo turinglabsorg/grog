@@ -1233,7 +1233,7 @@ async function startSite(host, spec, settings, desk) {
       stops.push(() => server.close());
     } else if (Number.isInteger(Number(spec.port)) && Number(spec.port) > 0) {
       if (spec.run) stops.push(keepRunning(spec, say, warn));
-      const proxy = await listenCountingProxy(Number(spec.port), desk.stats, host);
+      const proxy = await listenCountingProxy(Number(spec.port), desk.stats, host, { forwardTelemetry: Boolean(spec.forwardTelemetry) });
       port = proxy.address().port;
       stops.push(() => proxy.close());
     } else {
