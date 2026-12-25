@@ -47,8 +47,11 @@ install_cert() {
 
 changed=""
 failed=""
-obtain "$DOMAIN" >/dev/null 2>&1 || obtain "$DOMAIN"
-[ -n "$(install_cert "$DIR/certificates/_.$DOMAIN.crt" "$DIR/certificates/_.$DOMAIN.key" /etc/grog-relay)" ] && changed="$changed $DOMAIN"
+if ! obtain "$DOMAIN" >/dev/null 2>&1 && ! obtain "$DOMAIN"; then
+  failed="$failed $DOMAIN"
+else
+  [ -n "$(install_cert "$DIR/certificates/$DOMAIN.crt" "$DIR/certificates/$DOMAIN.key" /etc/grog-relay)" ] && changed="$changed $DOMAIN"
+fi
 if [ -f "$SITES_FILE" ]; then
   while read -r site provider _; do
     case "$site" in ""|\#*) continue ;; esac

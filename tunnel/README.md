@@ -87,4 +87,4 @@ Dev servers that check the Host header need to allow the domain: Vite `server.al
 
 ## Test
 
-`skill/tunnel.test.js` runs the relay with a throwaway CA and checks the whole path: a page, parallel requests, a WebSocket, a wrong token, an unknown link, closing, a hostile relay, a site domain with its own certificate, fixed and refused names, a takeover, `grog serve` (static files, refused paths, redirects, removing a site) and a relay restart that keeps the link. `tunnel/country_test.py` checks the country table and that only a site domain is stamped.
+`skill/tunnel.test.js` runs the relay with a throwaway CA and checks the whole path: a page, parallel requests, a WebSocket, a wrong token, an unknown link, closing, a hostile relay, a site domain with its own certificate, fixed and refused names, a takeover, `grog serve` (static files, refused paths, redirects, removing a site) and a relay restart that keeps the link. `tunnel/country_test.py` checks the country table and that only a site domain is stamped. `tunnel/renew_test.py` checks that `renew.sh` installs the apex-named relay certificate written by lego and isolates per-domain failures.
